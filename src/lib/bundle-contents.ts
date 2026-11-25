@@ -190,15 +190,16 @@ async function changeStock(
 /**
  * Insert-or-update the bundle line for `item` at `quantity`, refreshing the
  * row's value snapshot when the item is currently priced (a touched line
- * re-prices; untouched lines keep their create-time snapshot).
+ * re-prices; untouched lines keep their create-time snapshot). `existing` is
+ * the line snapshot already read by the caller (avoids a redundant query).
  */
 async function writeLine(
   supabase: SupabaseClient,
   bundleId: string,
   item: Item,
   quantity: number,
+  existing: LineSnapshot | null,
 ): Promise<void> {
-  const existing = await lineForItem(supabase, bundleId, item.id);
   const snapshot =
     (item.value_cents ?? 0) > 0
       ? { value_cents: item.value_cents, unit_cost_cents: item.unit_cost_cents }
@@ -248,7 +249,9 @@ async function removeLineRow(supabase: SupabaseClient, lineId: string): Promise<
 
 /**
  * Keep the single `allocated` allocation row for (bundle, item) equal to the
- * line's quantity. `quantity <= 0` marks it released instead.
+ * line's quantity. `quantity <= 0` marks every allocated row released instead.
+ * Uses a direct update (and only inserts when nothing was there) to avoid an
+ * extra read on the hot path.
  */
 async function setAllocation(
   supabase: SupabaseClient,
@@ -257,32 +260,29 @@ async function setAllocation(
   quantity: number,
   releaseNote: string | null,
 ): Promise<void> {
-  const { data } = await supabase
+  if (quantity <= 0) {
+    const { error } = await supabase
+      .from("allocations")
+      .update({ status: "released", released_at: new Date().toISOString(), release_note: releaseNote })
+      .eq("bundle_id", bundleId)
+      .eq("item_id", itemId)
+      .eq("status", "allocated");
+    if (error) throw new ContentsError("Couldn't update the bundle", 500, "DB");
+    return;
+  }
+  const { data, error } = await supabase
     .from("allocations")
-    .select("id")
+    .update({ quantity })
     .eq("bundle_id", bundleId)
     .eq("item_id", itemId)
     .eq("status", "allocated")
-    .order("created_at", { ascending: true });
-  const rows = (data ?? []) as { id: string }[];
-  if (quantity <= 0) {
-    for (const row of rows) {
-      await supabase
-        .from("allocations")
-        .update({ status: "released", released_at: new Date().toISOString(), release_note: releaseNote })
-        .eq("id", row.id);
-    }
-    return;
-  }
-  if (rows.length) {
-    const { error } = await supabase.from("allocations").update({ quantity }).eq("id", rows[0].id);
-    if (error) throw new ContentsError("Couldn't update the bundle", 500, "DB");
-  } else {
-    const { error } = await supabase
-      .from("allocations")
-      .insert({ bundle_id: bundleId, item_id: itemId, quantity, status: "allocated" });
-    if (error) throw new ContentsError("Couldn't update the bundle", 500, "DB");
-  }
+    .select("id");
+  if (error) throw new ContentsError("Couldn't update the bundle", 500, "DB");
+  if ((data ?? []).length > 0) return;
+  const { error: insertError } = await supabase
+    .from("allocations")
+    .insert({ bundle_id: bundleId, item_id: itemId, quantity, status: "allocated" });
+  if (insertError) throw new ContentsError("Couldn't update the bundle", 500, "DB");
 }
 
 async function logMovement(
@@ -304,15 +304,8 @@ async function logMovement(
   });
 }
 
-async function recomputeTotal(supabase: SupabaseClient, bundleId: string): Promise<void> {
-  const { data: rows } = await supabase
-    .from("bundle_items")
-    .select("value_cents, quantity")
-    .eq("bundle_id", bundleId);
-  const total = ((rows ?? []) as { value_cents: number; quantity: number }[]).reduce(
-    (n, r) => n + r.value_cents * r.quantity,
-    0,
-  );
+/** Persist a known bundle total (delta-computed by the caller). */
+async function setBundleTotal(supabase: SupabaseClient, bundleId: string, total: number): Promise<void> {
   const { error } = await supabase
     .from("bundles")
     .update({ total_value_cents: total })
@@ -347,12 +340,14 @@ export async function addLine(
   itemId: string,
   quantity: number,
 ): Promise<BundleWithItems> {
-  const bundle = await loadBundle(supabase, ownerId, bundleId);
-  assertEditable(bundle);
   assertQuantity(quantity);
-  const item = await readItem(supabase, ownerId, itemId);
+  const [bundle, item, prior] = await Promise.all([
+    loadBundle(supabase, ownerId, bundleId),
+    readItem(supabase, ownerId, itemId),
+    lineForItem(supabase, bundleId, itemId),
+  ]);
+  assertEditable(bundle);
   assertEligible(item);
-  const prior = await lineForItem(supabase, bundleId, itemId);
   const unitsAfter = (prior?.quantity ?? 0) + quantity;
   assertCopyCap(item, unitsAfter);
 
@@ -360,7 +355,7 @@ export async function addLine(
   try {
     await changeStock(supabase, ownerId, itemId, -quantity);
     undo.push(() => changeStock(supabase, ownerId, itemId, quantity));
-    await writeLine(supabase, bundleId, item, unitsAfter);
+    await writeLine(supabase, bundleId, item, unitsAfter, prior);
     undo.push(() => restoreLine(supabase, bundleId, itemId, prior));
     await setAllocation(supabase, bundleId, itemId, unitsAfter, null);
     undo.push(() => setAllocation(supabase, bundleId, itemId, prior?.quantity ?? 0, null));
@@ -369,16 +364,23 @@ export async function addLine(
     throw wrap(e);
   }
 
-  await logMovement(
-    supabase,
-    ownerId,
-    itemId,
-    -quantity,
-    "reserve",
-    bundleId,
-    `Added to bundle "${bundle.name}"`,
-  );
-  await recomputeTotal(supabase, bundleId);
+  const oldContrib = prior ? prior.value_cents * prior.quantity : 0;
+  const lineValueCents = (item.value_cents ?? 0) > 0 ? item.value_cents! : (prior?.value_cents ?? 0);
+  const newContrib = lineValueCents * unitsAfter;
+  const nextTotal = bundle.total_value_cents - oldContrib + newContrib;
+
+  await Promise.all([
+    logMovement(
+      supabase,
+      ownerId,
+      itemId,
+      -quantity,
+      "reserve",
+      bundleId,
+      `Added to bundle "${bundle.name}"`,
+    ),
+    setBundleTotal(supabase, bundleId, nextTotal),
+  ]);
   return bundleWithItems(supabase, ownerId, bundleId);
 }
 
@@ -391,9 +393,11 @@ export async function removeContentsLine(
   bundleId: string,
   lineId: string,
 ): Promise<BundleWithItems> {
-  const bundle = await loadBundle(supabase, ownerId, bundleId);
+  const [bundle, line] = await Promise.all([
+    loadBundle(supabase, ownerId, bundleId),
+    loadLine(supabase, bundleId, lineId),
+  ]);
   assertEditable(bundle);
-  const line = await loadLine(supabase, bundleId, lineId);
   const snapshot: LineSnapshot = {
     id: line.id,
     quantity: line.quantity,
@@ -422,16 +426,19 @@ export async function removeContentsLine(
     throw wrap(e);
   }
 
-  await logMovement(
-    supabase,
-    ownerId,
-    line.item_id,
-    line.quantity,
-    "release",
-    bundleId,
-    `Removed from bundle "${bundle.name}"`,
-  );
-  await recomputeTotal(supabase, bundleId);
+  const nextTotal = bundle.total_value_cents - line.value_cents * line.quantity;
+  await Promise.all([
+    logMovement(
+      supabase,
+      ownerId,
+      line.item_id,
+      line.quantity,
+      "release",
+      bundleId,
+      `Removed from bundle "${bundle.name}"`,
+    ),
+    setBundleTotal(supabase, bundleId, nextTotal),
+  ]);
   return bundleWithItems(supabase, ownerId, bundleId);
 }
 
@@ -448,9 +455,11 @@ export async function patchContentsLine(
   newItemId: string | null,
   quantity: number | null,
 ): Promise<BundleWithItems> {
-  const bundle = await loadBundle(supabase, ownerId, bundleId);
+  const [bundle, line] = await Promise.all([
+    loadBundle(supabase, ownerId, bundleId),
+    loadLine(supabase, bundleId, lineId),
+  ]);
   assertEditable(bundle);
-  const line = await loadLine(supabase, bundleId, lineId);
   const newQty = quantity ?? line.quantity;
   assertQuantity(newQty);
   const targetId = newItemId ?? line.item_id;
@@ -465,21 +474,20 @@ export async function patchContentsLine(
       assertCopyCap(item, newQty); // unique(bundle_id, item_id): this is the item's only line
     }
 
+    const priorLine: LineSnapshot = {
+      id: line.id,
+      quantity: line.quantity,
+      value_cents: line.value_cents,
+      unit_cost_cents: line.unit_cost_cents,
+    };
     const undo: Array<() => Promise<void>> = [];
     try {
       if (delta > 0) {
         await changeStock(supabase, ownerId, item.id, -delta);
         undo.push(() => changeStock(supabase, ownerId, item.id, delta));
       }
-      await writeLine(supabase, bundleId, item, newQty);
-      undo.push(() =>
-        restoreLine(supabase, bundleId, item.id, {
-          id: line.id,
-          quantity: line.quantity,
-          value_cents: line.value_cents,
-          unit_cost_cents: line.unit_cost_cents,
-        }),
-      );
+      await writeLine(supabase, bundleId, item, newQty, priorLine);
+      undo.push(() => restoreLine(supabase, bundleId, item.id, priorLine));
       await setAllocation(supabase, bundleId, item.id, newQty, null);
       undo.push(() => setAllocation(supabase, bundleId, item.id, line.quantity, null));
       if (delta < 0) {
@@ -491,23 +499,29 @@ export async function patchContentsLine(
       throw wrap(e);
     }
 
-    await logMovement(
-      supabase,
-      ownerId,
-      item.id,
-      -delta,
-      delta > 0 ? "reserve" : "release",
-      bundleId,
-      `Quantity in bundle "${bundle.name}" set to ×${newQty}`,
-    );
-    await recomputeTotal(supabase, bundleId);
+    const nextValueCents = (item.value_cents ?? 0) > 0 ? item.value_cents! : line.value_cents;
+    const nextTotal = bundle.total_value_cents - line.value_cents * line.quantity + nextValueCents * newQty;
+    await Promise.all([
+      logMovement(
+        supabase,
+        ownerId,
+        item.id,
+        -delta,
+        delta > 0 ? "reserve" : "release",
+        bundleId,
+        `Quantity in bundle "${bundle.name}" set to ×${newQty}`,
+      ),
+      setBundleTotal(supabase, bundleId, nextTotal),
+    ]);
     return bundleWithItems(supabase, ownerId, bundleId);
   }
 
   // ── Different item: substitute ────────────────────────────────────────────
-  const target = await readItem(supabase, ownerId, targetId);
+  const [target, targetPrior] = await Promise.all([
+    readItem(supabase, ownerId, targetId),
+    lineForItem(supabase, bundleId, targetId),
+  ]);
   assertEligible(target);
-  const targetPrior = await lineForItem(supabase, bundleId, target.id);
   const unitsAfter = (targetPrior?.quantity ?? 0) + newQty;
   assertCopyCap(target, unitsAfter);
 
@@ -516,7 +530,7 @@ export async function patchContentsLine(
     // Reserve the replacement first — nothing has changed if this fails.
     await changeStock(supabase, ownerId, target.id, -newQty);
     undo.push(() => changeStock(supabase, ownerId, target.id, newQty));
-    await writeLine(supabase, bundleId, target, unitsAfter);
+    await writeLine(supabase, bundleId, target, unitsAfter, targetPrior);
     undo.push(() => restoreLine(supabase, bundleId, target.id, targetPrior));
     await setAllocation(supabase, bundleId, target.id, unitsAfter, null);
     undo.push(() => setAllocation(supabase, bundleId, target.id, targetPrior?.quantity ?? 0, null));
@@ -541,24 +555,32 @@ export async function patchContentsLine(
     throw wrap(e);
   }
 
-  await logMovement(
-    supabase,
-    ownerId,
-    target.id,
-    -newQty,
-    "reserve",
-    bundleId,
-    `Substituted into bundle "${bundle.name}"`,
-  );
-  await logMovement(
-    supabase,
-    ownerId,
-    line.item_id,
-    line.quantity,
-    "release",
-    bundleId,
-    `Substituted out of bundle "${bundle.name}"`,
-  );
-  await recomputeTotal(supabase, bundleId);
+  const oldLineContrib = line.value_cents * line.quantity;
+  const oldTargetContrib = targetPrior ? targetPrior.value_cents * targetPrior.quantity : 0;
+  const targetValueCents = (target.value_cents ?? 0) > 0 ? target.value_cents! : (targetPrior?.value_cents ?? 0);
+  const newTargetContrib = targetValueCents * unitsAfter;
+  const nextTotal = bundle.total_value_cents - oldLineContrib - oldTargetContrib + newTargetContrib;
+
+  await Promise.all([
+    logMovement(
+      supabase,
+      ownerId,
+      target.id,
+      -newQty,
+      "reserve",
+      bundleId,
+      `Substituted into bundle "${bundle.name}"`,
+    ),
+    logMovement(
+      supabase,
+      ownerId,
+      line.item_id,
+      line.quantity,
+      "release",
+      bundleId,
+      `Substituted out of bundle "${bundle.name}"`,
+    ),
+    setBundleTotal(supabase, bundleId, nextTotal),
+  ]);
   return bundleWithItems(supabase, ownerId, bundleId);
 }

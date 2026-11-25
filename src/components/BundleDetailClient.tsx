@@ -77,11 +77,14 @@ export function BundleDetailClient({
   initial,
   sale,
   linkedListingIds,
+  inventoryItems,
 }: {
   initial: BundleWithItems;
   sale: BundleSale | null;
   /** eBay listing ids already linked to another live bundle — hidden here. */
   linkedListingIds: string[];
+  /** Eligible inventory preloaded by the server (active, in stock, priced). */
+  inventoryItems: Item[] | null;
 }) {
   const router = useRouter();
   const [bundle, setBundle] = useState(initial);
@@ -107,9 +110,10 @@ export function BundleDetailClient({
   const [markPrompt, setMarkPrompt] = useState(false);
   const [draftTitle, setDraftTitle] = useState<string | null>(null);
   const [pickId, setPickId] = useState("");
-  const [inventory, setInventory] = useState<Item[] | null>(null);
+  const [inventory, setInventory] = useState<Item[] | null>(inventoryItems);
   const [editor, setEditor] = useState<ContentsEditor | null>(null);
   const [invQuery, setInvQuery] = useState("");
+  const [invLoading, setInvLoading] = useState(false);
   const [contentsDirty, setContentsDirty] = useState(false);
 
   useEffect(() => {
@@ -458,7 +462,24 @@ export function BundleDetailClient({
     );
   }
 
-  /** Open the contents editor, loading inventory once on first use. */
+  /** Keep the cached picker inventory in sync after a bundle mutation. */
+  function adjustInventoryQty(itemId: string, deltaQty: number, fallback?: Item) {
+    setInventory((prev) => {
+      if (!prev) return prev;
+      const idx = prev.findIndex((it) => it.id === itemId);
+      if (idx === -1) {
+        if (!fallback || deltaQty <= 0) return prev;
+        const nextQty = fallback.quantity + deltaQty;
+        if (nextQty <= 0 || !fallback.active || (fallback.value_cents ?? 0) <= 0) return prev;
+        return [...prev, { ...fallback, quantity: nextQty }].sort((a, b) => a.name.localeCompare(b.name));
+      }
+      const next = prev.slice();
+      next[idx] = { ...next[idx], quantity: next[idx].quantity + deltaQty };
+      return next;
+    });
+  }
+
+  /** Open the contents editor, loading eligible inventory once on first use. */
   async function openContentsEditor(next: ContentsEditor) {
     setError(null);
     if (inventory) {
@@ -466,17 +487,18 @@ export function BundleDetailClient({
       setEditor(next);
       return;
     }
-    setBusy(true);
+    setInvQuery("");
+    setEditor(next);
+    setInvLoading(true);
     try {
-      const data = await api("/api/inventory");
+      const data = await api("/api/inventory?eligible=bundle");
       if (!Array.isArray(data)) throw new Error("Couldn't load your inventory");
       setInventory(data as Item[]);
-      setInvQuery("");
-      setEditor(next);
     } catch (e) {
       setError(e instanceof Error ? e.message : "Couldn't load your inventory");
+      setEditor(null);
     } finally {
-      setBusy(false);
+      setInvLoading(false);
     }
   }
 
@@ -507,9 +529,28 @@ export function BundleDetailClient({
         },
       );
       setBundle(updated);
-      setEditor(null);
-      setInvQuery("");
       if (draft) setContentsDirty(true);
+
+      if (isAdd) {
+        adjustInventoryQty(editor.itemId, -editor.qty);
+        // Keep the editor open for fast multi-add.
+        setInvQuery("");
+        setEditor({ mode: "add", itemId: "", qty: 1 });
+      } else if (currentLine) {
+        if (editor.itemId === currentLine.item_id) {
+          const delta = editor.qty - currentLine.quantity;
+          if (delta !== 0) adjustInventoryQty(currentLine.item_id, -delta, currentLine.item);
+        } else {
+          adjustInventoryQty(editor.itemId, -editor.qty);
+          adjustInventoryQty(currentLine.item_id, currentLine.quantity, currentLine.item);
+        }
+        setEditor(null);
+        setInvQuery("");
+      } else {
+        setEditor(null);
+        setInvQuery("");
+      }
+
       const name = truncated(chosen?.name ?? "item", 40);
       flash(
         isAdd
@@ -539,6 +580,7 @@ export function BundleDetailClient({
       const updated = await api(`/api/bundles/${bundle.id}/items/${bi.id}`, { method: "DELETE" });
       setBundle(updated);
       if (draft) setContentsDirty(true);
+      adjustInventoryQty(bi.item_id, bi.quantity, bi.item);
       if (editor && editor.mode === "edit" && editor.lineId === bi.id) setEditor(null);
       flash(
         `Removed ${truncated(bi.item.name, 40)} — ${pluralize(bi.quantity, "unit")} back in stock`,
@@ -1044,7 +1086,7 @@ export function BundleDetailClient({
             placeholder="Search inventory by name, UPC or set…"
             value={invQuery}
             onChange={(e) => setInvQuery(e.target.value)}
-            disabled={busy}
+            disabled={busy || invLoading}
             autoFocus
           />
           <ul className="max-h-64 divide-y divide-slate-100 dark:divide-slate-800 overflow-y-auto rounded-lg border border-slate-200 dark:border-slate-800">
@@ -1078,6 +1120,8 @@ export function BundleDetailClient({
                       <img
                         src={it.image_url}
                         alt=""
+                        loading="lazy"
+                        decoding="async"
                         className="h-10 w-8 shrink-0 rounded-sm border border-slate-200 dark:border-slate-800 object-cover"
                       />
                     ) : (
@@ -1105,7 +1149,7 @@ export function BundleDetailClient({
             })}
             {candidates.length === 0 && (
               <li className="px-3 py-3 hint">
-                No matching in-stock, priced items.
+                {invLoading ? "Loading your inventory…" : "No matching in-stock, priced items."}
               </li>
             )}
           </ul>

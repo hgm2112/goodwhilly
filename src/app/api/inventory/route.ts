@@ -6,7 +6,7 @@ import { recordPriceHistory } from "@/lib/price-history";
 // Union of ITEM_KINDS for `.includes()` checks.
 const VALID_KINDS = ITEM_KINDS as readonly string[];
 
-/** GET /api/inventory?kind=&q=&location_id=&unassigned= */
+/** GET /api/inventory?kind=&q=&location_id=&unassigned=&eligible=bundle */
 export async function GET(request: Request) {
   const auth = await authUser();
   if (!auth) return apiError("Unauthorized", 401);
@@ -17,9 +17,11 @@ export async function GET(request: Request) {
   const q = searchParams.get("q")?.trim();
   const locationId = searchParams.get("location_id");
   const unassigned = searchParams.get("unassigned") === "true";
+  // `eligible=bundle` narrows to rows a bundle can actually reserve: active,
+  // in stock, and priced. The default stays "all rows" because the inventory
+  // view shows paused/out-of-stock rows intentionally.
+  const eligible = searchParams.get("eligible");
 
-  // Paused items are included: the inventory view shows them (marked), and
-  // callers that care (sale form, bundle generation) filter themselves.
   let query = supabase
     .from("items")
     .select("*")
@@ -31,6 +33,9 @@ export async function GET(request: Request) {
     query = query.is("location_id", null);
   } else if (locationId && locationId !== "all") {
     query = query.eq("location_id", locationId);
+  }
+  if (eligible === "bundle") {
+    query = query.eq("active", true).gt("quantity", 0).gt("value_cents", 0);
   }
   if (q) {
     query = query.or(`name.ilike.%${q}%,upc.ilike.%${q}%,set_code.ilike.%${q}%`);

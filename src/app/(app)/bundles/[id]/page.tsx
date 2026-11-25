@@ -36,30 +36,45 @@ export default async function BundleDetailPage({ params }: { params: Promise<{ i
     0,
   );
 
-  const names = await bundleDisplayNames(supabase, user.id, [data]);
-  const displayName = names.get(data.id) ?? data.name;
+  const editable = data.status === "draft" || data.status === "allocated";
 
+  const [names, linkedBundlesRes, saleRes, inventoryRes] = await Promise.all([
+    bundleDisplayNames(supabase, user.id, [data]),
+    supabase
+      .from("bundles")
+      .select("id, ebay_listing_id")
+      .eq("owner_id", user.id)
+      .not("ebay_listing_id", "is", null)
+      .neq("id", data.id)
+      .neq("status", "cancelled"),
+    supabase
+      .from("sales")
+      .select("id, sold_at, gross_cents, fee_cents, shipping_cents, net_cents")
+      .eq("bundle_id", data.id)
+      .eq("owner_id", user.id)
+      .order("sold_at", { ascending: false })
+      .limit(1)
+      .maybeSingle(),
+    editable
+      ? supabase
+          .from("items")
+          .select("*")
+          .eq("owner_id", user.id)
+          .eq("active", true)
+          .gt("quantity", 0)
+          .gt("value_cents", 0)
+          .order("name")
+      : Promise.resolve({ data: null }),
+  ]);
+
+  const displayName = names.get(data.id) ?? data.name;
   // Listings already linked to another live bundle (cancelled bundles are
   // archived — their listings may be reused) stay out of this page's linker.
-  const { data: linkedBundles } = await supabase
-    .from("bundles")
-    .select("id, ebay_listing_id")
-    .eq("owner_id", user.id)
-    .not("ebay_listing_id", "is", null)
-    .neq("id", data.id)
-    .neq("status", "cancelled");
-  const linkedListingIds = (linkedBundles ?? [])
+  const linkedListingIds = (linkedBundlesRes.data ?? [])
     .map((b: { ebay_listing_id: string | null }) => b.ebay_listing_id)
     .filter((x: string | null): x is string => Boolean(x));
-
-  const { data: sale } = await supabase
-    .from("sales")
-    .select("id, sold_at, gross_cents, fee_cents, shipping_cents, net_cents")
-    .eq("bundle_id", data.id)
-    .eq("owner_id", user.id)
-    .order("sold_at", { ascending: false })
-    .limit(1)
-    .maybeSingle();
+  const sale = saleRes.data;
+  const inventoryItems = (inventoryRes.data ?? null) as import("@/lib/types").Item[] | null;
 
   const stockNote =
     data.status === "sold"
@@ -86,6 +101,7 @@ export default async function BundleDetailPage({ params }: { params: Promise<{ i
         initial={normalized}
         sale={sale ?? null}
         linkedListingIds={linkedListingIds}
+        inventoryItems={inventoryItems}
       />
     </div>
   );
