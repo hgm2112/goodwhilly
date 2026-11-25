@@ -90,6 +90,16 @@ export async function bundleWithItems(
   return { ...rest, items: bundle_items ?? [] };
 }
 
+/** All lines for a bundle with their joined items (used to build responses). */
+async function fetchLines(supabase: SupabaseClient, bundleId: string): Promise<Line[]> {
+  const { data, error } = await supabase
+    .from("bundle_items")
+    .select("*, item:items(*)")
+    .eq("bundle_id", bundleId);
+  if (error) throw new ContentsError("Couldn't load the bundle contents", 500, "DB");
+  return (data ?? []) as Line[];
+}
+
 async function loadLine(
   supabase: SupabaseClient,
   bundleId: string,
@@ -355,9 +365,24 @@ export async function addLine(
   try {
     await changeStock(supabase, ownerId, itemId, -quantity);
     undo.push(() => changeStock(supabase, ownerId, itemId, quantity));
-    await writeLine(supabase, bundleId, item, unitsAfter, prior);
+    const [lineRes, allocRes] = await Promise.allSettled([
+      writeLine(supabase, bundleId, item, unitsAfter, prior),
+      setAllocation(supabase, bundleId, itemId, unitsAfter, null),
+    ]);
+    if (lineRes.status === "rejected" || allocRes.status === "rejected") {
+      const cleanup: Array<() => Promise<void>> = [];
+      if (allocRes.status === "fulfilled") {
+        cleanup.push(() => setAllocation(supabase, bundleId, itemId, prior?.quantity ?? 0, null));
+      }
+      if (lineRes.status === "fulfilled") {
+        cleanup.push(() => restoreLine(supabase, bundleId, itemId, prior));
+      }
+      cleanup.push(() => changeStock(supabase, ownerId, itemId, quantity));
+      await runUndo(cleanup);
+      undo.length = 0;
+      throw wrap(lineRes.status === "rejected" ? lineRes.reason : (allocRes as PromiseRejectedResult).reason);
+    }
     undo.push(() => restoreLine(supabase, bundleId, itemId, prior));
-    await setAllocation(supabase, bundleId, itemId, unitsAfter, null);
     undo.push(() => setAllocation(supabase, bundleId, itemId, prior?.quantity ?? 0, null));
   } catch (e) {
     await runUndo(undo);
@@ -369,7 +394,7 @@ export async function addLine(
   const newContrib = lineValueCents * unitsAfter;
   const nextTotal = bundle.total_value_cents - oldContrib + newContrib;
 
-  await Promise.all([
+  const [, , lines] = await Promise.all([
     logMovement(
       supabase,
       ownerId,
@@ -380,8 +405,9 @@ export async function addLine(
       `Added to bundle "${bundle.name}"`,
     ),
     setBundleTotal(supabase, bundleId, nextTotal),
+    fetchLines(supabase, bundleId),
   ]);
-  return bundleWithItems(supabase, ownerId, bundleId);
+  return { ...bundle, total_value_cents: nextTotal, items: lines };
 }
 
 /**
@@ -409,7 +435,31 @@ export async function removeContentsLine(
   try {
     await changeStock(supabase, ownerId, line.item_id, line.quantity);
     undo.push(() => changeStock(supabase, ownerId, line.item_id, -line.quantity));
-    await removeLineRow(supabase, lineId);
+    const [lineRes, allocRes] = await Promise.allSettled([
+      removeLineRow(supabase, lineId),
+      setAllocation(supabase, bundleId, line.item_id, 0, "Line removed from bundle"),
+    ]);
+    if (lineRes.status === "rejected" || allocRes.status === "rejected") {
+      const cleanup: Array<() => Promise<void>> = [];
+      if (allocRes.status === "fulfilled") {
+        cleanup.push(() => setAllocation(supabase, bundleId, line.item_id, line.quantity, null));
+      }
+      if (lineRes.status === "fulfilled") {
+        cleanup.push(async () => {
+          await supabase.from("bundle_items").insert({
+            bundle_id: bundleId,
+            item_id: line.item_id,
+            quantity: snapshot.quantity,
+            value_cents: snapshot.value_cents,
+            unit_cost_cents: snapshot.unit_cost_cents,
+          });
+        });
+      }
+      cleanup.push(() => changeStock(supabase, ownerId, line.item_id, -line.quantity));
+      await runUndo(cleanup);
+      undo.length = 0;
+      throw wrap(lineRes.status === "rejected" ? lineRes.reason : (allocRes as PromiseRejectedResult).reason);
+    }
     undo.push(async () => {
       await supabase.from("bundle_items").insert({
         bundle_id: bundleId,
@@ -419,7 +469,6 @@ export async function removeContentsLine(
         unit_cost_cents: snapshot.unit_cost_cents,
       });
     });
-    await setAllocation(supabase, bundleId, line.item_id, 0, "Line removed from bundle");
     undo.push(() => setAllocation(supabase, bundleId, line.item_id, line.quantity, null));
   } catch (e) {
     await runUndo(undo);
@@ -427,7 +476,7 @@ export async function removeContentsLine(
   }
 
   const nextTotal = bundle.total_value_cents - line.value_cents * line.quantity;
-  await Promise.all([
+  const [, , lines] = await Promise.all([
     logMovement(
       supabase,
       ownerId,
@@ -438,8 +487,9 @@ export async function removeContentsLine(
       `Removed from bundle "${bundle.name}"`,
     ),
     setBundleTotal(supabase, bundleId, nextTotal),
+    fetchLines(supabase, bundleId),
   ]);
-  return bundleWithItems(supabase, ownerId, bundleId);
+  return { ...bundle, total_value_cents: nextTotal, items: lines };
 }
 
 /**
@@ -486,9 +536,24 @@ export async function patchContentsLine(
         await changeStock(supabase, ownerId, item.id, -delta);
         undo.push(() => changeStock(supabase, ownerId, item.id, delta));
       }
-      await writeLine(supabase, bundleId, item, newQty, priorLine);
+      const [lineRes, allocRes] = await Promise.allSettled([
+        writeLine(supabase, bundleId, item, newQty, priorLine),
+        setAllocation(supabase, bundleId, item.id, newQty, null),
+      ]);
+      if (lineRes.status === "rejected" || allocRes.status === "rejected") {
+        const cleanup: Array<() => Promise<void>> = [];
+        if (allocRes.status === "fulfilled") {
+          cleanup.push(() => setAllocation(supabase, bundleId, item.id, line.quantity, null));
+        }
+        if (lineRes.status === "fulfilled") {
+          cleanup.push(() => restoreLine(supabase, bundleId, item.id, priorLine));
+        }
+        if (delta > 0) cleanup.push(() => changeStock(supabase, ownerId, item.id, delta));
+        await runUndo(cleanup);
+        undo.length = 0;
+        throw wrap(lineRes.status === "rejected" ? lineRes.reason : (allocRes as PromiseRejectedResult).reason);
+      }
       undo.push(() => restoreLine(supabase, bundleId, item.id, priorLine));
-      await setAllocation(supabase, bundleId, item.id, newQty, null);
       undo.push(() => setAllocation(supabase, bundleId, item.id, line.quantity, null));
       if (delta < 0) {
         await changeStock(supabase, ownerId, item.id, -delta); // give |delta| back
@@ -501,7 +566,7 @@ export async function patchContentsLine(
 
     const nextValueCents = (item.value_cents ?? 0) > 0 ? item.value_cents! : line.value_cents;
     const nextTotal = bundle.total_value_cents - line.value_cents * line.quantity + nextValueCents * newQty;
-    await Promise.all([
+    const [, , lines] = await Promise.all([
       logMovement(
         supabase,
         ownerId,
@@ -512,8 +577,9 @@ export async function patchContentsLine(
         `Quantity in bundle "${bundle.name}" set to ×${newQty}`,
       ),
       setBundleTotal(supabase, bundleId, nextTotal),
+      fetchLines(supabase, bundleId),
     ]);
-    return bundleWithItems(supabase, ownerId, bundleId);
+    return { ...bundle, total_value_cents: nextTotal, items: lines };
   }
 
   // ── Different item: substitute ────────────────────────────────────────────
@@ -530,15 +596,55 @@ export async function patchContentsLine(
     // Reserve the replacement first — nothing has changed if this fails.
     await changeStock(supabase, ownerId, target.id, -newQty);
     undo.push(() => changeStock(supabase, ownerId, target.id, newQty));
-    await writeLine(supabase, bundleId, target, unitsAfter, targetPrior);
+    const [targetLineRes, targetAllocRes] = await Promise.allSettled([
+      writeLine(supabase, bundleId, target, unitsAfter, targetPrior),
+      setAllocation(supabase, bundleId, target.id, unitsAfter, null),
+    ]);
+    if (targetLineRes.status === "rejected" || targetAllocRes.status === "rejected") {
+      const cleanup: Array<() => Promise<void>> = [];
+      if (targetAllocRes.status === "fulfilled") {
+        cleanup.push(() => setAllocation(supabase, bundleId, target.id, targetPrior?.quantity ?? 0, null));
+      }
+      if (targetLineRes.status === "fulfilled") {
+        cleanup.push(() => restoreLine(supabase, bundleId, target.id, targetPrior));
+      }
+      cleanup.push(() => changeStock(supabase, ownerId, target.id, newQty));
+      await runUndo(cleanup);
+      undo.length = 0;
+      throw wrap(targetLineRes.status === "rejected" ? targetLineRes.reason : (targetAllocRes as PromiseRejectedResult).reason);
+    }
     undo.push(() => restoreLine(supabase, bundleId, target.id, targetPrior));
-    await setAllocation(supabase, bundleId, target.id, unitsAfter, null);
     undo.push(() => setAllocation(supabase, bundleId, target.id, targetPrior?.quantity ?? 0, null));
 
     // Then release the old line.
     await changeStock(supabase, ownerId, line.item_id, line.quantity);
     undo.push(() => changeStock(supabase, ownerId, line.item_id, -line.quantity));
-    await removeLineRow(supabase, line.id);
+    const [oldLineRes, oldAllocRes] = await Promise.allSettled([
+      removeLineRow(supabase, line.id),
+      setAllocation(supabase, bundleId, line.item_id, 0, "Substituted out of bundle"),
+    ]);
+    if (oldLineRes.status === "rejected" || oldAllocRes.status === "rejected") {
+      const cleanup: Array<() => Promise<void>> = [];
+      if (oldAllocRes.status === "fulfilled") {
+        cleanup.push(() => setAllocation(supabase, bundleId, line.item_id, line.quantity, null));
+      }
+      if (oldLineRes.status === "fulfilled") {
+        cleanup.push(async () => {
+          await supabase.from("bundle_items").insert({
+            bundle_id: bundleId,
+            item_id: line.item_id,
+            quantity: line.quantity,
+            value_cents: line.value_cents,
+            unit_cost_cents: line.unit_cost_cents,
+          });
+        });
+      }
+      cleanup.push(() => changeStock(supabase, ownerId, line.item_id, -line.quantity));
+      await runUndo(cleanup);
+      await runUndo(undo);
+      undo.length = 0;
+      throw wrap(oldLineRes.status === "rejected" ? oldLineRes.reason : (oldAllocRes as PromiseRejectedResult).reason);
+    }
     undo.push(async () => {
       await supabase.from("bundle_items").insert({
         bundle_id: bundleId,
@@ -548,7 +654,6 @@ export async function patchContentsLine(
         unit_cost_cents: line.unit_cost_cents,
       });
     });
-    await setAllocation(supabase, bundleId, line.item_id, 0, "Substituted out of bundle");
     undo.push(() => setAllocation(supabase, bundleId, line.item_id, line.quantity, null));
   } catch (e) {
     await runUndo(undo);
@@ -561,7 +666,7 @@ export async function patchContentsLine(
   const newTargetContrib = targetValueCents * unitsAfter;
   const nextTotal = bundle.total_value_cents - oldLineContrib - oldTargetContrib + newTargetContrib;
 
-  await Promise.all([
+  const [, , , lines] = await Promise.all([
     logMovement(
       supabase,
       ownerId,
@@ -581,6 +686,7 @@ export async function patchContentsLine(
       `Substituted out of bundle "${bundle.name}"`,
     ),
     setBundleTotal(supabase, bundleId, nextTotal),
+    fetchLines(supabase, bundleId),
   ]);
-  return bundleWithItems(supabase, ownerId, bundleId);
+  return { ...bundle, total_value_cents: nextTotal, items: lines };
 }

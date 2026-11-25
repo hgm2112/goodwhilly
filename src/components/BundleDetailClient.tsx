@@ -502,6 +502,105 @@ export function BundleDetailClient({
     }
   }
 
+  function optimisticApply(
+    prev: BundleWithItems,
+    ed: ContentsEditor,
+    currentLine: BundleWithItems["items"][number] | undefined,
+    chosen: Item | undefined,
+  ): { bundle: BundleWithItems } {
+    const lines = prev.items ?? [];
+    const valueCents =
+      (chosen?.value_cents ?? 0) > 0 ? chosen!.value_cents! : (currentLine?.value_cents ?? 0);
+    if (ed.mode === "add") {
+      if (!chosen) return { bundle: prev };
+      const existing = lines.find((bi) => bi.item_id === ed.itemId);
+      const oldContrib = existing ? existing.value_cents * existing.quantity : 0;
+      const nextQty = (existing?.quantity ?? 0) + ed.qty;
+      const nextContrib = valueCents * nextQty;
+      let nextLines: BundleWithItems["items"];
+      if (existing) {
+        nextLines = lines.map((bi) =>
+          bi.item_id === ed.itemId
+            ? { ...bi, quantity: nextQty, value_cents: valueCents, unit_cost_cents: chosen.unit_cost_cents }
+            : bi,
+        );
+      } else {
+        const tempLine: BundleWithItems["items"][number] = {
+          id: `tmp-${Date.now()}-${ed.itemId}`,
+          bundle_id: prev.id,
+          item_id: ed.itemId,
+          quantity: ed.qty,
+          value_cents: valueCents,
+          unit_cost_cents: chosen.unit_cost_cents,
+          item: chosen,
+        };
+        nextLines = [...lines, tempLine];
+      }
+      return {
+        bundle: {
+          ...prev,
+          total_value_cents: prev.total_value_cents - oldContrib + nextContrib,
+          items: nextLines,
+        },
+      };
+    }
+
+    // edit mode
+    if (!currentLine) return { bundle: prev };
+    if (ed.itemId === currentLine.item_id) {
+      const nextContrib = valueCents * ed.qty;
+      const oldContrib = currentLine.value_cents * currentLine.quantity;
+      return {
+        bundle: {
+          ...prev,
+          total_value_cents: prev.total_value_cents - oldContrib + nextContrib,
+          items: lines.map((bi) =>
+            bi.id === currentLine.id
+              ? { ...bi, quantity: ed.qty, value_cents: valueCents, unit_cost_cents: chosen?.unit_cost_cents ?? bi.unit_cost_cents }
+              : bi,
+          ),
+        },
+      };
+    }
+
+    // substitute
+    if (!chosen) return { bundle: prev };
+    const withoutOld = lines.filter((bi) => bi.id !== currentLine.id);
+    const targetExisting = withoutOld.find((bi) => bi.item_id === ed.itemId);
+    const oldLineContrib = currentLine.value_cents * currentLine.quantity;
+    const oldTargetContrib = targetExisting ? targetExisting.value_cents * targetExisting.quantity : 0;
+    const nextQty = (targetExisting?.quantity ?? 0) + ed.qty;
+    const nextTargetContrib = valueCents * nextQty;
+    let nextLines: BundleWithItems["items"];
+    if (targetExisting) {
+      nextLines = withoutOld.map((bi) =>
+        bi.item_id === ed.itemId
+          ? { ...bi, quantity: nextQty, value_cents: valueCents, unit_cost_cents: chosen.unit_cost_cents }
+          : bi,
+      );
+    } else {
+      nextLines = [
+        ...withoutOld,
+        {
+          id: `tmp-${Date.now()}-${ed.itemId}`,
+          bundle_id: prev.id,
+          item_id: ed.itemId,
+          quantity: ed.qty,
+          value_cents: valueCents,
+          unit_cost_cents: chosen.unit_cost_cents,
+          item: chosen,
+        },
+      ];
+    }
+    return {
+      bundle: {
+        ...prev,
+        total_value_cents: prev.total_value_cents - oldLineContrib - oldTargetContrib + nextTargetContrib,
+        items: nextLines,
+      },
+    };
+  }
+
   /** Apply the editor: POST a new line, or PATCH substitution + quantity. */
   async function applyEditor() {
     if (!editor || !editor.itemId) return;
@@ -510,10 +609,39 @@ export function BundleDetailClient({
         ? (bundle.items ?? []).find((bi) => bi.id === editor.lineId)
         : undefined;
     const chosen = (inventory ?? []).find((it) => it.id === editor.itemId);
-    setBusy(true);
+    const prevBundle = bundle;
+    const prevInventory = inventory;
+    const prevEditor = editor;
+    const prevQuery = invQuery;
+    const prevContentsDirty = contentsDirty;
+    const isAdd = editor.mode === "add";
+
+    // Optimistic UI: update bundle/inventory immediately, reconcile on success.
+    const optimistic = optimisticApply(bundle, editor, currentLine, chosen);
     setError(null);
+    setBusy(true);
+    setBundle(optimistic.bundle);
+    if (draft) setContentsDirty(true);
+    if (isAdd) {
+      adjustInventoryQty(editor.itemId, -editor.qty);
+      setInvQuery("");
+      setEditor({ mode: "add", itemId: "", qty: 1 });
+    } else if (currentLine) {
+      if (editor.itemId === currentLine.item_id) {
+        const delta = editor.qty - currentLine.quantity;
+        if (delta !== 0) adjustInventoryQty(currentLine.item_id, -delta, currentLine.item);
+      } else {
+        adjustInventoryQty(editor.itemId, -editor.qty);
+        adjustInventoryQty(currentLine.item_id, currentLine.quantity, currentLine.item);
+      }
+      setEditor(null);
+      setInvQuery("");
+    } else {
+      setEditor(null);
+      setInvQuery("");
+    }
+    const name = truncated(chosen?.name ?? "item", 40);
     try {
-      const isAdd = editor.mode === "add";
       const updated = await api(
         isAdd
           ? `/api/bundles/${bundle.id}/items`
@@ -528,30 +656,7 @@ export function BundleDetailClient({
           ),
         },
       );
-      setBundle(updated);
-      if (draft) setContentsDirty(true);
-
-      if (isAdd) {
-        adjustInventoryQty(editor.itemId, -editor.qty);
-        // Keep the editor open for fast multi-add.
-        setInvQuery("");
-        setEditor({ mode: "add", itemId: "", qty: 1 });
-      } else if (currentLine) {
-        if (editor.itemId === currentLine.item_id) {
-          const delta = editor.qty - currentLine.quantity;
-          if (delta !== 0) adjustInventoryQty(currentLine.item_id, -delta, currentLine.item);
-        } else {
-          adjustInventoryQty(editor.itemId, -editor.qty);
-          adjustInventoryQty(currentLine.item_id, currentLine.quantity, currentLine.item);
-        }
-        setEditor(null);
-        setInvQuery("");
-      } else {
-        setEditor(null);
-        setInvQuery("");
-      }
-
-      const name = truncated(chosen?.name ?? "item", 40);
+      setBundle(updated as BundleWithItems);
       flash(
         isAdd
           ? `Added ${name} ×${editor.qty}`
@@ -560,6 +665,11 @@ export function BundleDetailClient({
             : `Quantity updated to ×${editor.qty}`,
       );
     } catch (e) {
+      setBundle(prevBundle);
+      setInventory(prevInventory);
+      setEditor(prevEditor);
+      setInvQuery(prevQuery);
+      setContentsDirty(prevContentsDirty);
       setError(e instanceof Error ? e.message : "Couldn't update the bundle");
     } finally {
       setBusy(false);
@@ -574,18 +684,31 @@ export function BundleDetailClient({
       )
     )
       return;
-    setBusy(true);
+    const prevBundle = bundle;
+    const prevInventory = inventory;
+    const prevEditor = editor;
+    const prevContentsDirty = contentsDirty;
     setError(null);
+    setBusy(true);
+    setBundle({
+      ...bundle,
+      total_value_cents: bundle.total_value_cents - bi.value_cents * bi.quantity,
+      items: (bundle.items ?? []).filter((line) => line.id !== bi.id),
+    });
+    if (draft) setContentsDirty(true);
+    adjustInventoryQty(bi.item_id, bi.quantity, bi.item);
+    if (editor && editor.mode === "edit" && editor.lineId === bi.id) setEditor(null);
     try {
       const updated = await api(`/api/bundles/${bundle.id}/items/${bi.id}`, { method: "DELETE" });
-      setBundle(updated);
-      if (draft) setContentsDirty(true);
-      adjustInventoryQty(bi.item_id, bi.quantity, bi.item);
-      if (editor && editor.mode === "edit" && editor.lineId === bi.id) setEditor(null);
+      setBundle(updated as BundleWithItems);
       flash(
         `Removed ${truncated(bi.item.name, 40)} — ${pluralize(bi.quantity, "unit")} back in stock`,
       );
     } catch (e) {
+      setBundle(prevBundle);
+      setInventory(prevInventory);
+      setEditor(prevEditor);
+      setContentsDirty(prevContentsDirty);
       setError(e instanceof Error ? e.message : "Couldn't remove the line");
     } finally {
       setBusy(false);
