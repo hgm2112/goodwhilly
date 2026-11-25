@@ -590,6 +590,7 @@ export function generateListingText(opts: {
     ``,
     `Items are sold as-is. Photos shown are examples of condition unless stated.`,
     `Fast shipping with tracking.`,
+    `Combined shipping offered and an extra booster if multiple lots are purchased!`,
   ].join("\n");
 
   return { title, description };
