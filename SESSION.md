@@ -1,4 +1,4 @@
-Last session: 2026-11-18 (inventory redesign + foil/group overrides + edit-form/detail cleanup `b5d3400`, `606c56b`); prior 2026-10-14 (mobile dashboard overflow fix `9240cfb`; PWA Android bar/icon recolor `b64ad16`); prior same day: 2026-10-13 (PWA/install + icon fixes `ac4f9c0`); eBay analytics date-range/views fix `2692b83`, sealed price Bundle sub-name fix `db56e90`, eBay listings Views & Watchers `b9ef1a0`, permanent scan catalog `2182367`; prior 2026-10-12 (later 3: Adjust Stock dialog → target-quantity model `91f9117`; same day: Adjust Stock dialog redesign `dacf685`, price/integer input digit-deletion fix `9d93b0b`, sealed price lookup for Bundle + individual pack subcategories); prior 2026-10-11 (new day; 2026-10-05, 2026-10-01, 2026-09-30, 2026-09-26, 2026-09-25 and 2026-09-24).
+Last session: 2026-11-25 (bundle draft combined-shipping note `9af1ce5`); prior 2026-11-18 (inventory redesign + foil/group overrides + edit-form/detail cleanup `b5d3400`, `606c56b`); prior 2026-10-14 (mobile dashboard overflow fix `9240cfb`; PWA Android bar/icon recolor `b64ad16`); prior same day: 2026-10-13 (PWA/install + icon fixes `ac4f9c0`); eBay analytics date-range/views fix `2692b83`, sealed price Bundle sub-name fix `db56e90`, eBay listings Views & Watchers `b9ef1a0`, permanent scan catalog `2182367`; prior 2026-10-12 (later 3: Adjust Stock dialog → target-quantity model `91f9117`; same day: Adjust Stock dialog redesign `dacf685`, price/integer input digit-deletion fix `9d93b0b`, sealed price lookup for Bundle + individual pack subcategories); prior 2026-10-11 (new day; 2026-10-05, 2026-10-01, 2026-09-30, 2026-09-26, 2026-09-25 and 2026-09-24).
 Repo: goodwhilly (Next.js 15 + Supabase inventory app
 for an MTG/eBay reseller). Read `AGENTS.md` first for full operating context;
 this file records where the previous session left off.
@@ -2383,3 +2383,14 @@ black disc.
   browser checks for palette/fonts/.hint italics/scan layout/install icons;
   run `npm run build` only with the dev server stopped.
 - Per-change detail lives in the eight "later" entries above.
+
+## Session 2026-11-25 — bundle draft combined-shipping note
+
+- Added the requested footer line to generated bundle listing drafts:
+  "Combined shipping offered and an extra booster if multiple lots are purchased!"
+- Change is in `generateListingText` (`src/lib/bundle.ts`), the single
+  source for draft text, so both `POST /api/bundles/[id]/draft` and the
+  bundle detail **Regenerate** button pick it up.
+- Existing saved drafts are unchanged until regenerated and saved (same
+  never-auto-regenerate behavior as before).
+- typecheck + lint green; committed `9af1ce5`, pushed to main.
