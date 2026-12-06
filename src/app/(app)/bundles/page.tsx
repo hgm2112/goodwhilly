@@ -101,7 +101,7 @@ export default async function BundlesPage() {
                 0,
               );
               return (
-                <details key={g.key} open className="group">
+                <details key={g.key} open={g.key !== "sold"} className="group">
                   <summary className="flex cursor-pointer list-none select-none items-center gap-2 rounded-lg px-1 py-1 hover:bg-slate-50 dark:hover:bg-slate-800/60 [&::-webkit-details-marker]:hidden">
                     <ChevronIcon className="h-4 w-4 shrink-0 text-slate-400 transition-transform group-open:rotate-90" />
                     <span className="text-xs font-bold uppercase tracking-wide text-slate-500 dark:text-slate-400">
