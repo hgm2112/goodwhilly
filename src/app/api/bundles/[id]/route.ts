@@ -1,17 +1,86 @@
 import { NextResponse } from "next/server";
 import { authUser, apiError } from "@/lib/api-helper";
 import { listingLinkConflict } from "@/lib/bundle";
+import { normalizeName } from "@/lib/utils";
 import type { SupabaseClient } from "@supabase/supabase-js";
+import type { Item } from "@/lib/types";
 
 type Params = { params: Promise<{ id: string }> };
 
 const ALLOWED_STATUS = new Set(["draft", "allocated", "listed", "sold", "cancelled"]);
 
+function parseReleases(raw: unknown): Map<string, string | null> | undefined {
+  if (!Array.isArray(raw)) return undefined;
+  const map = new Map<string, string | null>();
+  for (const entry of raw) {
+    if (typeof entry !== "object" || entry === null) continue;
+    const { itemId, locationId } = entry as { itemId?: unknown; locationId?: unknown };
+    if (typeof itemId !== "string" || !itemId.trim()) continue;
+    map.set(
+      itemId.trim(),
+      typeof locationId === "string" && locationId.trim() ? locationId.trim() : null,
+    );
+  }
+  return map.size ? map : undefined;
+}
+
+async function findOrCreateDestinationRow(
+  supabase: SupabaseClient,
+  ownerId: string,
+  source: Item,
+  destLocationId: string | null,
+): Promise<Item | null> {
+  let query = supabase.from("items").select("*").eq("owner_id", ownerId);
+  query = source.upc ? query.eq("upc", source.upc) : query.is("upc", null);
+  query = destLocationId ? query.eq("location_id", destLocationId) : query.is("location_id", null);
+  const { data: rows } = await query;
+  const existing = ((rows ?? []) as Item[]).find(
+    (r) => normalizeName(r.name) === normalizeName(source.name),
+  );
+  if (existing) return existing;
+
+  // Copy the source item into the destination location as a fresh row (qty 0; caller adds).
+  const {
+    id: _id,
+    created_at: _ca,
+    updated_at: _ua,
+    quantity: _q,
+    location_id: _loc,
+    ...rest
+  } = source as Item & Record<string, unknown>;
+  void _id;
+  void _ca;
+  void _ua;
+  void _q;
+  void _loc;
+  const { data: created, error } = await supabase
+    .from("items")
+    .insert({ ...rest, owner_id: ownerId, location_id: destLocationId, quantity: 0 })
+    .select()
+    .single();
+  if (error || !created) {
+    // Race / unique conflict: re-read the existing row.
+    let retry = supabase.from("items").select("*").eq("owner_id", ownerId);
+    retry = source.upc ? retry.eq("upc", source.upc) : retry.is("upc", null);
+    retry = destLocationId ? retry.eq("location_id", destLocationId) : retry.is("location_id", null);
+    const { data: rows2 } = await retry;
+    return ((rows2 ?? []) as Item[]).find((r) => normalizeName(r.name) === normalizeName(source.name)) ?? null;
+  }
+  return created as Item;
+}
+
+/**
+ * Release allocated stock. When `releases` maps an item to a destination
+ * location different from its current location, the released quantity is moved
+ * to that location's matching item row (merged if it exists, created if not)
+ * instead of being added back to the original row.
+ */
 async function releaseAllocations(
   supabase: SupabaseClient,
   ownerId: string,
   bundleId: string,
   note: string,
+  releases?: Map<string, string | null>,
 ) {
   const { data: allocations } = await supabase
     .from("allocations")
@@ -20,26 +89,65 @@ async function releaseAllocations(
     .eq("status", "allocated");
 
   for (const allocation of allocations ?? []) {
-    const { data: item } = await supabase
+    const { data: source } = await supabase
       .from("items")
-      .select("quantity")
+      .select("*")
       .eq("id", allocation.item_id)
       .eq("owner_id", ownerId)
       .single();
-    if (item) {
-      await supabase
-        .from("items")
-        .update({ quantity: (item.quantity ?? 0) + allocation.quantity })
-        .eq("id", allocation.item_id);
-      await supabase.from("item_movements").insert({
-        item_id: allocation.item_id,
-        owner_id: ownerId,
-        delta: allocation.quantity,
-        reason: "release",
-        ref_id: bundleId,
-        note,
-      });
+
+    if (source) {
+      const sourceItem = source as Item;
+      const hasOverride = releases?.has(allocation.item_id) ?? false;
+      const destLoc = hasOverride ? (releases!.get(allocation.item_id) ?? null) : (sourceItem.location_id ?? null);
+      const sameLocation = (sourceItem.location_id ?? null) === destLoc;
+
+      if (sameLocation) {
+        await supabase
+          .from("items")
+          .update({ quantity: (sourceItem.quantity ?? 0) + allocation.quantity })
+          .eq("id", allocation.item_id);
+        await supabase.from("item_movements").insert({
+          item_id: allocation.item_id,
+          owner_id: ownerId,
+          delta: allocation.quantity,
+          reason: "release",
+          ref_id: bundleId,
+          note,
+        });
+      } else {
+        const target = await findOrCreateDestinationRow(supabase, ownerId, sourceItem, destLoc);
+        if (target) {
+          await supabase
+            .from("items")
+            .update({ quantity: (target.quantity ?? 0) + allocation.quantity })
+            .eq("id", target.id);
+          await supabase.from("item_movements").insert({
+            item_id: target.id,
+            owner_id: ownerId,
+            delta: allocation.quantity,
+            reason: "release",
+            ref_id: bundleId,
+            note: `${note} (moved from original location)`,
+          });
+        } else {
+          // Fallback: restore to original row so stock is never lost.
+          await supabase
+            .from("items")
+            .update({ quantity: (sourceItem.quantity ?? 0) + allocation.quantity })
+            .eq("id", allocation.item_id);
+          await supabase.from("item_movements").insert({
+            item_id: allocation.item_id,
+            owner_id: ownerId,
+            delta: allocation.quantity,
+            reason: "release",
+            ref_id: bundleId,
+            note,
+          });
+        }
+      }
     }
+
     await supabase
       .from("allocations")
       .update({ status: "released", released_at: new Date().toISOString(), release_note: note })
@@ -126,7 +234,8 @@ export async function PATCH(request: Request, { params }: Params) {
 
   let releasedCount: number | null = null;
   if (status === "cancelled" && bundle.status !== "cancelled" && bundle.status !== "sold") {
-    releasedCount = await releaseAllocations(supabase, user.id, id, "Bundle cancelled");
+    const releases = parseReleases(body?.releases);
+    releasedCount = await releaseAllocations(supabase, user.id, id, "Bundle cancelled", releases);
   }
 
   const { data: updated, error: updateError } = await supabase
@@ -146,6 +255,7 @@ export async function DELETE(request: Request, { params }: Params) {
   if (!auth) return apiError("Unauthorized", 401);
   const { supabase, user } = auth;
   const { id } = await params;
+  const body = (await request.json().catch(() => null)) as Record<string, unknown> | null;
 
   const { data: bundle } = await supabase
     .from("bundles")
@@ -158,7 +268,8 @@ export async function DELETE(request: Request, { params }: Params) {
     return apiError("A sold bundle cannot be deleted. Add a sale adjustment instead.", 409);
   }
 
-  await releaseAllocations(supabase, user.id, id, "Bundle deleted");
+  const releases = parseReleases(body?.releases);
+  await releaseAllocations(supabase, user.id, id, "Bundle deleted", releases);
   const { error } = await supabase.from("bundles").delete().eq("id", id).eq("owner_id", user.id);
   if (error) return apiError(error.message, 500, { code: "DB" });
   return NextResponse.json({ ok: true });

@@ -98,6 +98,8 @@ export function BundleDetailClient({
   const [listingPrice, setListingPrice] = useState<number | null>(null);
   const [listingShipping, setListingShipping] = useState<number | null>(null);
   const [soldPanel, setSoldPanel] = useState<null | "record">(null);
+  const [releasePanel, setReleasePanel] = useState<null | "cancel" | "delete">(null);
+  const [releaseDest, setReleaseDest] = useState<Record<string, string>>({}); // itemId -> locationId ("" = unassigned)
   const [soldGross, setSoldGross] = useState<number | null>(null);
   const [soldFee, setSoldFee] = useState<number | null>(null);
   const [soldShipping, setSoldShipping] = useState<number | null>(null);
@@ -199,6 +201,71 @@ export function BundleDetailClient({
     } catch (e) {
       setError(e instanceof Error ? e.message : "Update failed");
     } finally {
+      setBusy(false);
+    }
+  }
+
+  function openReleasePanel(mode: "cancel" | "delete") {
+    // Allocated/draft bundles were never physically pulled — release back to original locations.
+    if (bundle.status !== "listed") {
+      if (mode === "cancel") void setStatus("cancelled");
+      else void remove();
+      return;
+    }
+    const next: Record<string, string> = {};
+    for (const bi of bundle.items ?? []) {
+      next[bi.item_id] = bi.item?.location_id ?? "";
+    }
+    setReleaseDest(next);
+    setReleasePanel(mode);
+    setError(null);
+  }
+
+  async function submitReleaseCancel() {
+    setBusy(true);
+    setError(null);
+    try {
+      const releases = (bundle.items ?? []).map((bi) => ({
+        itemId: bi.item_id,
+        locationId: (releaseDest[bi.item_id] ?? (bi.item?.location_id ?? "")) || null,
+      }));
+      const updated = await api(`/api/bundles/${bundle.id}`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ status: "cancelled", releases }),
+      });
+      setBundle(updated);
+      const released = updated?._released ?? 0;
+      flash(
+        released > 0
+          ? `Cancelled — released ${pluralize(released, "reserved line")}; stock restored`
+          : "Cancelled — reserved stock was restored to inventory",
+      );
+      setReleasePanel(null);
+      router.refresh();
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "Update failed");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function submitReleaseDelete() {
+    setBusy(true);
+    setError(null);
+    try {
+      const releases = (bundle.items ?? []).map((bi) => ({
+        itemId: bi.item_id,
+        locationId: (releaseDest[bi.item_id] ?? (bi.item?.location_id ?? "")) || null,
+      }));
+      await api(`/api/bundles/${bundle.id}`, {
+        method: "DELETE",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ releases }),
+      });
+      router.replace("/bundles");
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "Couldn't delete");
       setBusy(false);
     }
   }
@@ -799,7 +866,7 @@ export function BundleDetailClient({
               <button className="btn btn-secondary" onClick={openSoldPanel} disabled={busy}>
                 Mark sold
               </button>
-              <button className="btn btn-ghost text-red-600 dark:text-red-400" onClick={() => setStatus("cancelled")} disabled={busy}>
+              <button className="btn btn-ghost text-red-600 dark:text-red-400" onClick={() => openReleasePanel("cancel")} disabled={busy}>
                 Cancel & release
               </button>
               <button
@@ -825,7 +892,7 @@ export function BundleDetailClient({
             </>
           )}
           {bundle.status !== "sold" && (
-            <button className="btn btn-ghost text-slate-400" onClick={remove} disabled={busy}>
+            <button className="btn btn-ghost text-slate-400" onClick={() => openReleasePanel("delete")} disabled={busy}>
               Delete
             </button>
           )}
@@ -856,6 +923,77 @@ export function BundleDetailClient({
             </button>
           </div>
         ))}
+
+      {/* Cancel/delete release panel (listed bundles): choose where each item goes back */}
+      {releasePanel && (
+        <div className="card space-y-3">
+          <div>
+            <p className="text-sm font-bold">
+              {releasePanel === "delete" ? "Delete bundle & release stock" : "Cancel & release stock"}
+            </p>
+            <p className="hint mt-1">
+              This bundle was listed, so the items may have been moved. Choose where each item goes back.
+              If that product is already in the chosen box, the quantities will be merged.
+            </p>
+          </div>
+          <ul className="divide-y divide-slate-100 dark:divide-slate-800">
+            {(bundle.items ?? []).map((bi) => {
+              const currentLoc = bi.item?.location_id ?? "";
+              const currentLocKnown = !currentLoc || locations.some((l) => l.id === currentLoc);
+              return (
+                <li key={bi.id} className="flex flex-col gap-2 py-2 sm:flex-row sm:items-center sm:gap-3">
+                  <span className="min-w-0 flex-1">
+                    <span className="block truncate text-sm font-medium">
+                      {truncated(bi.item?.name ?? "Item", 55)}
+                      {bi.quantity > 1 ? ` ×${bi.quantity}` : ""}
+                    </span>
+                    <span className="block text-xs text-slate-400">
+                      Current location: {boxName(bi.item?.location_id ?? null)}
+                    </span>
+                  </span>
+                  <label className="flex items-center gap-2 sm:shrink-0">
+                    <span className="text-xs font-semibold text-slate-500 dark:text-slate-400">Put back in</span>
+                    <select
+                      className="input w-full sm:w-48"
+                      value={releaseDest[bi.item_id] ?? currentLoc}
+                      onChange={(e) =>
+                        setReleaseDest((prev) => ({ ...prev, [bi.item_id]: e.target.value }))
+                      }
+                      disabled={busy}
+                    >
+                      <option value="">Unassigned</option>
+                      {!currentLocKnown && <option value={currentLoc}>{boxName(currentLoc)}</option>}
+                      {locations.map((loc) => (
+                        <option key={loc.id} value={loc.id}>
+                          {loc.name}
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                </li>
+              );
+            })}
+          </ul>
+          <div className="flex flex-wrap gap-2">
+            <button
+              className={`btn ${releasePanel === "delete" ? "btn-danger" : "btn-primary"}`}
+              onClick={() =>
+                releasePanel === "delete" ? void submitReleaseDelete() : void submitReleaseCancel()
+              }
+              disabled={busy}
+            >
+              {busy
+                ? "Releasing…"
+                : releasePanel === "delete"
+                  ? "Delete bundle & release stock"
+                  : "Cancel & release stock"}
+            </button>
+            <button className="btn btn-secondary" onClick={() => setReleasePanel(null)} disabled={busy}>
+              {releasePanel === "delete" ? "Never mind" : "Keep bundle"}
+            </button>
+          </div>
+        </div>
+      )}
 
       {/* Actual Listing Price / Shipping Fee */}
       {listingPanel && (
