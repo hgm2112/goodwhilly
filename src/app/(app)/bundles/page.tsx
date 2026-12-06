@@ -96,6 +96,10 @@ export default async function BundlesPage() {
             {GROUPS.map((g) => {
               const rows = wrapped.filter((b) => b.status === g.key);
               if (!rows.length) return null;
+              const totalCents = rows.reduce(
+                (n, b) => n + (b.listing_price_cents ?? bundlePriceCents(b.total_value_cents)),
+                0,
+              );
               return (
                 <details key={g.key} open className="group">
                   <summary className="flex cursor-pointer list-none select-none items-center gap-2 rounded-lg px-1 py-1 hover:bg-slate-50 dark:hover:bg-slate-800/60 [&::-webkit-details-marker]:hidden">
@@ -104,6 +108,9 @@ export default async function BundlesPage() {
                       {g.label}
                     </span>
                     <span className="text-xs text-slate-400">({rows.length})</span>
+                    <span className="text-xs font-semibold text-emerald-700 dark:text-emerald-300">
+                      {centsToUsd(totalCents)}
+                    </span>
                   </summary>
                   <ul className="mt-2 space-y-2">
                     {rows.map((b) => (
