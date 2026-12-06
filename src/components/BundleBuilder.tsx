@@ -8,7 +8,6 @@ import { centsToUsd, ITEM_KINDS, kindLabel, truncated } from "@/lib/utils";
 import {
   BUNDLE_DISCOUNT_PCT,
   BUNDLE_TOLERANCE_CENTS,
-  bundleCopyCap,
   bundlePriceCents,
   gameOf,
   isExcludedByReleaseDate,
@@ -146,11 +145,13 @@ export function BundleBuilder() {
     return [...gamesSeen].join(" + ");
   }, [selectedItems]);
 
-  /** Max copies of one product in this bundle: stock ∩ per-bundle copy cap.
-   *  0 = can't go in at all (paused / out of stock / unpriced). */
+  /** Max copies of one product in this pre-built bundle: stock only.
+   *  Pre-built bundles are hand-picked, so the $20/5 copy-cap rule does not
+   *  apply (that rule stays for random bundles). 0 = can't go in at all
+   *  (paused / out of stock / unpriced). */
   function pickCap(item: Item): number {
     if (!item.active || item.quantity <= 0 || (item.value_cents ?? 0) <= 0) return 0;
-    return Math.min(item.quantity, bundleCopyCap(item.value_cents));
+    return item.quantity;
   }
 
   function switchMode(next: BuildMode) {
@@ -307,6 +308,8 @@ export function BundleBuilder() {
           // Untouched field → the auto 10%-off price; cleared → null → the
           // bundle falls back to the derived price everywhere it's shown.
           listingPriceCents: prePriceEdited ? prePrice : derivedPriceCents,
+          // Hand-picked bundle: skip the $20/5 copy-cap rule (random bundles keep it).
+          prebuilt: true,
         }),
       });
       const data = await res.json().catch(() => null);
@@ -683,7 +686,7 @@ export function BundleBuilder() {
                             ? "Out of stock"
                             : "No price — can't be bundled"
                           : atCap
-                            ? "Already at this item's bundle limit"
+                            ? "Already using all available stock"
                             : undefined
                       }
                       onClick={() => addSelected(it)}

@@ -23,11 +23,14 @@ const DUP_ELIGIBLE_VALUE_CENTS = 2000;
  * client. Returns a caller-facing `{ error, status, code }` instead of a
  * result when the preview no longer matches inventory (deleted, paused, sold
  * out, over stock, or breaching the duplicate rules).
+ * `enforceDupCap` defaults to true (random bundles); pre-built hand-picked
+ * bundles pass false so only real stock limits apply.
  */
 async function resultFromLines(
   supabase: SupabaseClient,
   ownerId: string,
   rawLines: unknown[],
+  opts?: { enforceDupCap?: boolean },
 ): Promise<{ result: GameBundleResult } | { error: string; status: number; code?: string }> {
   const invalid = { error: "Invalid bundle lines", status: 400 };
   if (!rawLines.length) return invalid;
@@ -58,14 +61,18 @@ async function resultFromLines(
     status: 409,
     code: "STALE_PREVIEW",
   };
+  const enforceDupCap = opts?.enforceDupCap !== false;
   const lines: GameBundleResult["lines"] = [];
   let totalCents = 0;
   for (const [itemId, qty] of merged) {
     const item = byId.get(itemId);
     const value = item?.value_cents ?? 0;
     if (!item || !item.active || item.quantity <= 0 || value <= 0) return stale;
-    const cap =
-      value >= DUP_ELIGIBLE_VALUE_CENTS ? Math.min(item.quantity, 1) : Math.min(item.quantity, DUP_MAX_UNITS);
+    const cap = enforceDupCap
+      ? value >= DUP_ELIGIBLE_VALUE_CENTS
+        ? Math.min(item.quantity, 1)
+        : Math.min(item.quantity, DUP_MAX_UNITS)
+      : item.quantity;
     if (qty > cap) return stale;
     lines.push({ item, quantity: qty, valueCents: value });
     totalCents += value * qty;
@@ -121,6 +128,7 @@ export async function POST(request: Request) {
   const body = (await request.json().catch(() => null)) as Record<string, unknown> | null;
   const nameRaw = String(body?.name ?? "").trim();
   const rawLines = Array.isArray(body?.lines) ? (body.lines as unknown[]) : null;
+  const prebuilt = body?.prebuilt === true;
 
   // Optional Actual Listing Price at creation (pre-built mode). null/absent
   // leaves the column unset → displays fall back to the derived price.
@@ -140,7 +148,9 @@ export async function POST(request: Request) {
 
   if (rawLines) {
     // Persist the previewed bundle exactly as shown — no re-roll.
-    const built = await resultFromLines(supabase, user.id, rawLines);
+    // Pre-built (hand-picked) lines skip the $20/5 copy-cap rule; random
+    // preview lines keep it.
+    const built = await resultFromLines(supabase, user.id, rawLines, { enforceDupCap: !prebuilt });
     if ("error" in built) {
       return apiError(built.error, built.status, built.code ? { code: built.code } : undefined);
     }
