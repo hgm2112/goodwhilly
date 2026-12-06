@@ -1,10 +1,11 @@
 "use client";
 
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { useRouter } from "next/navigation";
 import { NumberDollars } from "@/components/ui/Modal";
 import { ArtworkThumb } from "@/components/ArtworkThumb";
 import { centsToUsd, ITEM_KINDS, kindLabel, truncated } from "@/lib/utils";
+import { clearPrebuiltDraft, readPrebuiltDraft, writePrebuiltDraft } from "@/lib/prebuilt-draft";
 import {
   BUNDLE_DISCOUNT_PCT,
   BUNDLE_TOLERANCE_CENTS,
@@ -68,6 +69,24 @@ export function BundleBuilder() {
   const [invQuery, setInvQuery] = useState("");
   const [prePrice, setPrePrice] = useState<number | null>(null);
   const [prePriceEdited, setPrePriceEdited] = useState(false);
+  const draftHydrated = useRef(false);
+  // Load the in-progress pre-built draft (saved by Inventory "Add to bundle").
+  useEffect(() => {
+    const draft = readPrebuiltDraft();
+    if (Object.keys(draft).length > 0) {
+      setSelected(draft);
+      setMode("prebuilt");
+    }
+    const id = window.setTimeout(() => {
+      draftHydrated.current = true;
+    }, 0);
+    return () => window.clearTimeout(id);
+  }, []);
+  // Persist pre-built selection so it survives navigation (Inventory <-> Bundles).
+  useEffect(() => {
+    if (!draftHydrated.current) return;
+    writePrebuiltDraft(selected);
+  }, [selected]);
 
   function flash(m: string) {
     setToast(m);
@@ -153,6 +172,36 @@ export function BundleBuilder() {
     if (!item.active || item.quantity <= 0 || (item.value_cents ?? 0) <= 0) return 0;
     return item.quantity;
   }
+
+  // Drop draft entries that no longer exist or can't be bundled.
+  useEffect(() => {
+    if (!allItems.length) return;
+    setSelected((prev) => {
+      if (Object.keys(prev).length === 0) return prev;
+      let changed = false;
+      const next: Record<string, number> = {};
+      for (const [id, qty] of Object.entries(prev)) {
+        const item = allItems.find((it) => it.id === id);
+        if (!item) {
+          changed = true;
+          continue;
+        }
+        const cap = pickCap(item);
+        if (cap <= 0) {
+          changed = true;
+          continue;
+        }
+        const fixed = Math.min(cap, qty);
+        if (fixed !== qty) changed = true;
+        if (fixed > 0) next[id] = fixed;
+      }
+      if (changed) {
+        writePrebuiltDraft(next);
+        return next;
+      }
+      return prev;
+    });
+  }, [allItems]);
 
   function switchMode(next: BuildMode) {
     if (next === mode) return;
@@ -319,6 +368,7 @@ export function BundleBuilder() {
       }
       flash(`Bundle created — stock reserved`);
       setCreatedRecently((n) => n + 1);
+      clearPrebuiltDraft();
       setSelected({});
       setPrePrice(null);
       setPrePriceEdited(false);
@@ -545,7 +595,10 @@ export function BundleBuilder() {
               <button
                 type="button"
                 className="btn btn-ghost text-xs"
-                onClick={() => setSelected({})}
+                onClick={() => {
+                  clearPrebuiltDraft();
+                  setSelected({});
+                }}
                 disabled={creating}
               >
                 Clear all

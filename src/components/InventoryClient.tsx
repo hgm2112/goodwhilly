@@ -14,6 +14,7 @@ import {
   toCsv,
 } from "@/lib/utils";
 import { inventoryGroupByKey } from "@/lib/inventory-groups";
+import { addToPrebuiltDraft } from "@/lib/prebuilt-draft";
 import type { Item, Location, PriceHistoryPoint } from "@/lib/types";
 
 // ---------------------------------------------------------------------------
@@ -233,6 +234,27 @@ export function InventoryClient({
   function flash(message: string) {
     setToast(message);
     setTimeout(() => setToast(null), 2500);
+  }
+
+  function addToBundle(item: Item) {
+    if (!item.active) {
+      flash("Can't add to bundle — this item is paused.");
+      return;
+    }
+    if (item.quantity <= 0) {
+      flash("Can't add to bundle — out of stock.");
+      return;
+    }
+    if ((item.value_cents ?? 0) <= 0) {
+      flash("Can't add to bundle — no price yet.");
+      return;
+    }
+    const res = addToPrebuiltDraft(item.id, item.quantity);
+    if (!res.added) {
+      flash(`Already at max stock (${item.quantity}) in your bundle draft.`);
+      return;
+    }
+    flash(res.qty > 1 ? `Added to bundle draft (×${res.qty} in draft).` : "Added to bundle draft.");
   }
 
   async function fetchHistory(itemId: string) {
@@ -869,6 +891,7 @@ export function InventoryClient({
               onClose={() => setDetailId(null)}
               onEdit={() => setEditing(currentDetail)}
               onAddStock={() => { setAdjusting(currentDetail); setAdjustQty(currentDetail.quantity); setAdjustError(null); }}
+              onAddToBundle={() => addToBundle(currentDetail)}
               onToggleActive={() => toggleActive(currentDetail)}
               onDelete={() => remove(currentDetail)}
               onRefresh={() => refreshPrice(currentDetail)}
@@ -935,6 +958,7 @@ export function InventoryClient({
               onClose={closeMobileDetail}
               onEdit={() => setEditing(currentDetail)}
               onAddStock={() => { setAdjusting(currentDetail); setAdjustQty(currentDetail.quantity); setAdjustError(null); }}
+              onAddToBundle={() => addToBundle(currentDetail)}
               onToggleActive={() => toggleActive(currentDetail)}
               onDelete={() => remove(currentDetail)}
               onRefresh={() => refreshPrice(currentDetail)}
@@ -1129,6 +1153,7 @@ function DetailPanel({
   onClose,
   onEdit,
   onAddStock,
+  onAddToBundle,
   onToggleActive,
   onDelete,
   onRefresh,
@@ -1143,6 +1168,7 @@ function DetailPanel({
   onClose: () => void;
   onEdit: () => void;
   onAddStock: () => void;
+  onAddToBundle: () => void;
   onToggleActive: () => void;
   onDelete: () => void;
   onRefresh: () => void;
@@ -1156,6 +1182,14 @@ function DetailPanel({
   const oos = isOutOfStock(item);
   const primaryLabel = paused ? "Resume" : oos ? "Restock" : "Add stock";
   const primaryAction = paused ? onToggleActive : onAddStock;
+  const canBundle = item.active && item.quantity > 0 && (item.value_cents ?? 0) > 0;
+  const bundleReason = !item.active
+    ? "Item is paused"
+    : item.quantity <= 0
+      ? "Out of stock"
+      : (item.value_cents ?? 0) <= 0
+        ? "No price yet"
+        : undefined;
 
   return (
     <div className="flex h-full flex-col">
@@ -1255,6 +1289,15 @@ function DetailPanel({
         <div className="flex flex-wrap items-center gap-2">
           <button type="button" className="btn btn-primary flex-1" onClick={primaryAction}>{primaryLabel}</button>
           <button type="button" className="btn btn-secondary flex-1" onClick={onEdit}>Edit</button>
+          <button
+            type="button"
+            className="btn btn-secondary flex-1"
+            onClick={onAddToBundle}
+            disabled={!canBundle}
+            title={bundleReason ?? "Add this item to your in-progress pre-built bundle"}
+          >
+            Add to bundle
+          </button>
           <div className="relative">
             <button type="button" className="btn btn-secondary px-3" onClick={() => setMenuOpen(!menuOpen)} aria-label="More actions">⋯</button>
             {menuOpen && (
