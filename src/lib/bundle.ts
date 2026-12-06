@@ -583,12 +583,13 @@ export function generateListingText(opts: {
     )
     .join("\n");
 
+  const single = count === 1;
   const description = [
-    `Contents (${pluralize(count, "item")}):`,
+    `${single ? "Content" : "Contents"} (${pluralize(count, "item")}):`,
     ``,
     itemLines,
     ``,
-    `Items are sold as-is. Photos shown are examples of condition unless stated.`,
+    `${single ? "Item is" : "Items are"} sold as-is. Photos shown are examples of condition unless stated.`,
     `Fast shipping with tracking.`,
     `Combined shipping offered and an extra booster if multiple lots are purchased!`,
   ].join("\n");
