@@ -2394,3 +2394,12 @@ black disc.
 - Existing saved drafts are unchanged until regenerated and saved (same
   never-auto-regenerate behavior as before).
 - typecheck + lint green; committed `9af1ce5`, pushed to main.
+
+## Session 2026-12-06 — prebuilt bundles, release locations, inventory-to-bundle draft, bundle page polish
+
+- **Prebuilt bundle copy cap** (`c02c022`): removed the $20/5 copy-cap rule for hand-picked pre-built bundle creation (builder + `POST /api/bundles` when `prebuilt: true`), so pre-built bundles can include up to real stock. Random bundle generation/creation still enforces the cap. Bundle-detail content edits unchanged (option A).
+- **Listed-bundle cancel/delete release location** (`88b9d26`): cancelling or deleting a **listed** bundle now opens a per-item “Put back in” location picker; released stock moves to the chosen location (merges into an existing same-product row there, or creates one). Allocated/draft bundles keep the original one-click release back to the original location. Server release logic accepts per-item destinations.
+- **Inventory “Add to bundle” draft flow** (`ac6d04a`): inventory detail panel buttons are now [Add stock/Restock/Resume] [Edit] [Add to bundle] […]. “Add to bundle” adds +1 (up to stock) to a browser-saved pre-built draft (`gw_prebuilt_bundle_draft`) and stays on Inventory; Bundles page loads that draft into Pre-built mode. Cleared on create/Clear all.
+- **Bundles page polish** (`a44a97a`, `c564745`): group headers show the main bundle-price total next to the count; Sold group defaults to collapsed (others open).
+- **Single-item listing draft wording** (`87adb6f`): `generateListingText` uses singular “Content (1 item):” / “Item is sold as-is.” when count is 1.
+- Verified: `npm run typecheck` + `npm run lint` green after each change. No production build (dev server running). Not browser-verified.
